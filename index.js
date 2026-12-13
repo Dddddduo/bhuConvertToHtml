@@ -59,6 +59,46 @@ function makeQuestionKey(chapter, type, question) {
     return `${chapter}@@${text}`
 }
 
+// ---------------- 逐题解析 ----------------
+// 解析数据在 lib/makesi_explain.js 里（目前只有马克思题库）。
+// 查找 key = 章节@@去题号去空白题干@@排序后的答案，避免同名题干/选项乱序时对不上。
+
+function explainStemKey(text) {
+    return String(text == null ? '' : text)
+        .replace(/^\s*\d+\s*[、.．)）]\s*/, '')
+        .replace(/\s+/g, '')
+        .trim()
+}
+
+function explainAnswerKey(answer) {
+    return String(answer == null ? '' : answer).toUpperCase().split('').sort().join('')
+}
+
+function getQuestionExplain(chapter, question) {
+    const dict = window.MAKESI_EXPLAIN
+    if (!dict || !question) return ''
+    const key = `${chapter}@@${explainStemKey(question.question)}@@${explainAnswerKey(question.answer)}`
+    return dict[key] || ''
+}
+
+// 解析卡片：只有提交过（或恢复过历史作答）的题才显示，避免一进来就剧透答案
+function buildExplainCard(chapter, question, submitResult) {
+    if (!submitResult) return null
+    const explain = getQuestionExplain(chapter, question)
+    const card = document.createElement('div')
+    card.className = 'explain-card'
+    const head = document.createElement('div')
+    head.className = 'explain-head'
+    head.innerHTML = `<span class="explain-title">解析</span><span class="explain-verdict ${submitResult.chooseRight ? 'right' : 'wrong'}">${submitResult.chooseRight ? '回答正确' : '回答错误'}</span>`
+    card.appendChild(head)
+    const body = document.createElement('p')
+    body.className = 'explain-body'
+    body.textContent = explain || '这道题暂时没有收录解析。'
+    if (!explain) body.classList.add('explain-empty')
+    card.appendChild(body)
+    return card
+}
+
 // 统一题型：题库里的单选/多选在内存中原地合并成「不定项」
 function normalizeBank(data) {
     if (!data || typeof data !== 'object') return data
@@ -369,6 +409,7 @@ function renderQuestion(data, globalIndex, questionMap) {
     });
 
     const historyAnswer = String(question.userAnswer || '').toUpperCase()
+    let explainCard = null
     if (historyAnswer) {
         selectedAnswers = historyAnswer.split('').filter(key => originalToDisplay[key] !== undefined)
         const selectedDisplay = selectedAnswers.map(key => originalToDisplay[key]).join('')
@@ -379,6 +420,9 @@ function renderQuestion(data, globalIndex, questionMap) {
             }
         });
         checkMultiChoice(optionsDiv, correctDisplay, selectedDisplay);
+        explainCard = buildExplainCard(chapter, question, {
+            chooseRight: question.chooseRight === true
+        })
     }
 
     const submitBtn = document.createElement('button');
@@ -393,9 +437,20 @@ function renderQuestion(data, globalIndex, questionMap) {
         checkMultiChoice(optionsDiv, correctDisplay, selectedDisplay)
         buildErrQustion(globalIndex, question)
         record(canonical, chooseRight)
+        // 每题提交即入答案库（按章节@@题干存），换题库/刷新页面都不会丢
+        if (typeof rememberAnswer === 'function') rememberAnswer(chapter, question)
+        // 提交后立刻显示解析（考试模式下不出解析，交卷后统一给出）
+        const next = buildExplainCard(chapter, question, { chooseRight })
+        if (explainCard) {
+            explainCard.replaceWith(next)
+        } else {
+            resultDiv.insertBefore(next, submitBtn)
+        }
+        explainCard = next
     });
     resultDiv.appendChild(questionDiv);
     resultDiv.appendChild(optionsDiv);
+    if (explainCard) resultDiv.appendChild(explainCard);
     resultDiv.appendChild(submitBtn);
 }
 
