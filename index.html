@@ -43,6 +43,7 @@
             <button type="button" class="resetButton">清空历史记录</button>
             <button type="button" class="saveButton">保存做题记录</button>
             <button type="button" class="statsButton">错题分析</button>
+            <button type="button" class="examButton">模拟考试</button>
             <label class="shuffle-toggle"><input type="checkbox" id="shuffleQuestions"><span>题目乱序</span></label>
             <label class="shuffle-toggle"><input type="checkbox" id="shuffleOptions"><span>选项乱序</span></label>
         </div>
@@ -59,6 +60,16 @@
                 <button type="button" class="stats-clear" id="statsClear">清空统计</button>
                 <span class="stats-note">统计只保存在当前浏览器，重置做题记录不会清除</span>
             </div>
+        </div>
+    </div>
+    <div class="exam-overlay" id="examOverlay" hidden>
+        <div class="exam-panel" role="dialog" aria-modal="true" aria-labelledby="examTitle">
+            <div class="exam-header">
+                <h2 id="examTitle">模拟考试</h2>
+                <button type="button" class="exam-close" id="examClose" aria-label="关闭">×</button>
+            </div>
+            <div class="exam-body" id="examBody"></div>
+            <div class="exam-footer" id="examFooter"></div>
         </div>
     </div>
     <div class="header" style="text-align: center; margin-bottom: 30px;">
@@ -118,7 +129,7 @@
 
 <!-- CDN 引入解析库 -->
 <script src="./node_modules/mammoth/mammoth.browser.js"></script>
-<script src="./indexDB.js"></script>
+<script src="./indexDB.js?v=20261214"></script>
 <script type="module">
     import {main} from "./test.js"
 
@@ -128,16 +139,30 @@
     // 页面加载时检查 IndexedDB
     document.addEventListener('DOMContentLoaded', async () => {
 
-        const savedData = await getJsonData();
-        // console.log(jsonData)
+        // 先读作答记录，再把老版本混在题库快照里的作答迁移过来
+        await loadAnswerMap();
+        await migrateLegacyAnswers();
 
-        // 只有本地确实存在做题记录时才恢复，避免把 null 覆盖到 data 上
+        const savedData = await getJsonData();
+
+        // 只有本地确实存在题库快照时才恢复，避免把 null 覆盖到 data 上
         if (savedData && Object.keys(savedData).length != 0) {
             data = savedData;
+            const restored = applyAnswersToBank(data);
             showResult(data);
+            // 标题栏回到上次那套题库，别让用户以为记录没了
+            const label = await loadBankLabel();
+            if (label) navTitle.textContent = label;
+            if (restored > 0) showToast(`已恢复上次的做题记录 ${restored} 题`);
         }
 
     });
+
+    // 切换题库时同时记住名字，刷新后才能回到同一套题
+    function setBankLabel(text) {
+        navTitle.textContent = text;
+        saveBankLabel(text);
+    }
 
     // 转换按钮事件 通用
     document.getElementById('convertButton').addEventListener('click', async () => {
@@ -160,44 +185,64 @@
     // 转换按钮事件 常用1 - 通过相对路径获取文件
     document.getElementById('convertButtonRecent1').addEventListener('click', async () => {
         processFileFromPath('./lib/xixuan.md', 'first_file.md');
-        navTitle.textContent = '大二下(习选)题目导航';
+        setBankLabel('大二下(习选)题目导航');
     });
 
     // 转换按钮事件 常用2 - 通过相对路径获取文件
     document.getElementById('convertButtonRecent2').addEventListener('click', async () => {
         processFileFromPath('./lib/maoxuan.md', 'second_file.md');
-        navTitle.textContent = '大二下(毛概)题目导航';
+        setBankLabel('大二下(毛概)题目导航');
     });
 
     // 转换按钮事件 常用3 - 通过相对路径获取文件
     document.getElementById('convertButtonRecent3').addEventListener('click', async () => {
         processFileFromPath('./lib/sizhen.md', 'third_file.md');
-        navTitle.textContent = '大一下(思政)题目导航';
+        setBankLabel('大一下(思政)题目导航');
     });
 
     // 转换按钮事件 常用4 - 通过相对路径获取文件
     document.getElementById('convertButtonRecent4').addEventListener('click', async () => {
         processFileFromPath('./lib/jindaishi.md', 'first_file.md');
-        navTitle.textContent = '大一上(近代史)题目导航';
+        setBankLabel('大一上(近代史)题目导航');
     });
 
     // 转换按钮事件 常用5 - 通过相对路径获取文件
     document.getElementById('convertButtonRecent5').addEventListener('click', async () => {
         processFileFromPath('./lib/makesi.md', 'first_file.md');
-        navTitle.textContent = '大二上(马克思)题目导航';
+        setBankLabel('大二上(马克思)题目导航');
     });
+
+    // 轻提示：保存/恢复/清空这类操作要让用户看见结果
+    let toastTimer = null;
+    function showToast(message) {
+        let el = document.getElementById('appToast');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'appToast';
+            el.className = 'app-toast';
+            document.body.appendChild(el);
+        }
+        el.textContent = message;
+        el.classList.add('show');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { el.classList.remove('show'); }, 2600);
+    }
 
     // 处理文件的通用函数
     async function processFile(file) {
         try {
             let parsedData = await parseFile(file);
-            console.log(parsedData);
             parsedData = JSON.parse(parsedData);
-            // 关键修复：把解析结果同步到模块级 data，
-            // 否则「保存做题记录」保存的仍是页面加载时的旧值（甚至是 null）
+            // 换题库不再立刻覆盖已保存的记录：先把解析结果同步到模块级 data，
+            // 再把以前存过的作答按「章节@@题干」合并回来，最后才回写快照
             data = parsedData;
-            await saveJsonData(data);
+            await loadAnswerMap();
+            const restored = applyAnswersToBank(data);
+            saveJsonData(data);
             showResult(data);
+            if (restored > 0) {
+                showToast(`已恢复这套题上次的作答 ${restored} 题`);
+            }
         } catch (error) {
             console.error('Error processing file:', error);
             alert(`Error: ${error.message}`);
@@ -233,14 +278,20 @@
         const saveBtn = document.querySelector('.saveButton');
 
         try {
+            await loadAnswerMap();
+            // 把当前题库所有作答收进答案库，再存一份题库快照
+            const count = harvestAnswers(data);
+            await saveAnswerMapNow();
             await saveJsonData(data);
             console.log('Changes saved successfully.');
-            // 给用户一个「确实保存了」的可见反馈
+            // 给用户一个「确实保存了、存了多少」的可见反馈
             if (saveBtn) {
                 const originalText = saveBtn.textContent;
                 saveBtn.textContent = '已保存 ✓';
                 setTimeout(() => { saveBtn.textContent = originalText; }, 1200);
             }
+            const total = Object.keys((answerMapCache && answerMapCache.answers) || {}).length;
+            showToast(count > 0 ? `已保存 ${count} 道题的作答（累计 ${total} 题）` : `当前题库还没有作答，已保存题库快照（累计 ${total} 题）`);
         } catch (e) {
             console.error('Failed to save records:', e);
             alert(`保存失败：${e.message}`);
@@ -260,43 +311,19 @@
     //     }
     // });
 
-    // 重置数据
+    // 重置数据：只清空「当前这套题库」，其他题库的作答保留
     document.querySelector('.resetButton').addEventListener('click', async () => {
-        // console.log(data)
         if (!data || Object.keys(data).length === 0) {
             alert('当前没有做题记录');
             return;
         }
-        Object.keys(data).forEach(chapter => {
-            let value = data[chapter]
-            Object.keys(value).forEach(item => {
-                if (data[chapter][item].length > 0) {
-
-                    data[chapter][item].forEach((q, idx) => {
-                        if (q.userAnswer) {
-                            q.userAnswer = ""
-                            q.chooseRight = undefined
-
-                        }
-
-                    })
-
-                }
-
-            })
-        });
-        await saveJsonData(data)
+        await loadAnswerMap();
+        const cleared = clearBankAnswers(data);
+        await saveAnswerMapNow();
+        await saveJsonData(data);
         // 清空后重新渲染：回到第一题，导航颜色一并清空
         showResult(data);
-        // console.log(data)
-        // try {
-        //     await deleteJsonData();
-        //     document.getElementById('result').style.display = 'none';
-        //     document.getElementById('fileInput').value = '';
-        //     showMessage('Data reset. Please upload a new file.');
-        // } catch (e) {
-        //     showError('Failed to reset data: ' + e.message);
-        // }
+        showToast(cleared > 0 ? `已清空当前题库的作答 ${cleared} 题` : '当前题库还没有作答记录');
     });
 
     // 解析文件
@@ -363,7 +390,9 @@
 
 
 </script>
-<script src="./index.js"></script>
+<script src="./lib/makesi_explain.js"></script>
+<script src="./index.js?v=20261213"></script>
+<script src="./exam.js?v=20261213"></script>
 </body>
 
 </html>
